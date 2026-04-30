@@ -1,80 +1,97 @@
-import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+// Open Brain — Cloud Run / Cloud SQL fork
+//
+// Adapted from upstream OB1 Supabase Edge Function (server/index.ts).
+// Changes:
+//   - Supabase client + RLS replaced with direct Cloud SQL Postgres via `pg`
+//   - OpenRouter embeddings + metadata replaced with Gemini API
+//   - x-brain-key auth retained verbatim (MCP_ACCESS_KEY env var)
+//   - Cloud Run health endpoint added (/healthz)
+//
+// Environment variables (provided by Cloud Run via Secret Manager):
+//   DATABASE_URL       — postgres://user:pass@host:port/db
+//   GEMINI_API_KEY     — Google AI Studio API key
+//   MCP_ACCESS_KEY     — shared secret for x-brain-key header
+//
+// Optional:
+//   GEMINI_EMBED_MODEL    — default "text-embedding-004"
+//   GEMINI_METADATA_MODEL — default "gemini-2.5-flash"
+//   EMBED_DIMENSIONS      — default 1536 (matches thoughts.embedding column)
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPTransport } from "@hono/mcp";
 import { Hono } from "hono";
 import { z } from "zod";
-import { createClient } from "@supabase/supabase-js";
+import pg from "pg";
 
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const OPENROUTER_API_KEY = Deno.env.get("OPENROUTER_API_KEY")!;
+const DATABASE_URL = Deno.env.get("DATABASE_URL")!;
+const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY")!;
 const MCP_ACCESS_KEY = Deno.env.get("MCP_ACCESS_KEY")!;
 
-const OPENROUTER_BASE = "https://openrouter.ai/api/v1";
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+const GEMINI_EMBED_MODEL = Deno.env.get("GEMINI_EMBED_MODEL") || "text-embedding-004";
+const GEMINI_METADATA_MODEL = Deno.env.get("GEMINI_METADATA_MODEL") || "gemini-2.5-flash";
+const EMBED_DIMENSIONS = Number(Deno.env.get("EMBED_DIMENSIONS") || "1536");
+
+const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
+
+const pool = new pg.Pool({
+  connectionString: DATABASE_URL,
+  max: 5,
+  idleTimeoutMillis: 30_000,
+});
 
 async function getEmbedding(text: string): Promise<number[]> {
-  const r = await fetch(`${OPENROUTER_BASE}/embeddings`, {
+  const url = `${GEMINI_BASE}/models/${GEMINI_EMBED_MODEL}:embedContent?key=${GEMINI_API_KEY}`;
+  const r = await fetch(url, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-      "Content-Type": "application/json",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: "openai/text-embedding-3-small",
-      input: text,
+      content: { parts: [{ text }] },
+      outputDimensionality: EMBED_DIMENSIONS,
     }),
   });
   if (!r.ok) {
     const msg = await r.text().catch(() => "");
-    throw new Error(`OpenRouter embeddings failed: ${r.status} ${msg}`);
+    throw new Error(`Gemini embeddings failed: ${r.status} ${msg}`);
   }
   const d = await r.json();
-  return d.data[0].embedding;
+  return d.embedding.values;
 }
 
 async function extractMetadata(text: string): Promise<Record<string, unknown>> {
-  const r = await fetch(`${OPENROUTER_BASE}/chat/completions`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "openai/gpt-4o-mini",
-      response_format: { type: "json_object" },
-      messages: [
-        {
-          role: "system",
-          content: `Extract metadata from the user's captured thought. Return JSON with:
+  const url = `${GEMINI_BASE}/models/${GEMINI_METADATA_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+  const systemInstruction = `Extract metadata from the user's captured thought. Return JSON with:
 - "people": array of people mentioned (empty if none)
 - "action_items": array of implied to-dos (empty if none)
 - "dates_mentioned": array of dates YYYY-MM-DD (empty if none)
 - "topics": array of 1-3 short topic tags (always at least one)
 - "type": one of "observation", "task", "idea", "reference", "person_note"
-Only extract what's explicitly there.`,
-        },
-        { role: "user", content: text },
-      ],
+Only extract what's explicitly there.`;
+
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents: [{ role: "user", parts: [{ text }] }],
+      generationConfig: { responseMimeType: "application/json" },
     }),
   });
+  if (!r.ok) {
+    return { topics: ["uncategorized"], type: "observation" };
+  }
   const d = await r.json();
   try {
-    return JSON.parse(d.choices[0].message.content);
+    const raw = d.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}";
+    return JSON.parse(raw);
   } catch {
     return { topics: ["uncategorized"], type: "observation" };
   }
 }
 
-// --- MCP Server Setup ---
+// --- MCP Server ---
 
-const server = new McpServer({
-  name: "open-brain",
-  version: "1.0.0",
-});
+const server = new McpServer({ name: "open-brain", version: "1.0.0" });
 
-// Tool 1: Semantic Search
 server.registerTool(
   "search_thoughts",
   {
@@ -90,58 +107,49 @@ server.registerTool(
   async ({ query, limit, threshold }) => {
     try {
       const qEmb = await getEmbedding(query);
-      const { data, error } = await supabase.rpc("match_thoughts", {
-        query_embedding: qEmb,
-        match_threshold: threshold,
-        match_count: limit,
-        filter: {},
-      });
+      const sql = `
+        select id, content, metadata, created_at,
+               1 - (embedding <=> $1::vector) as similarity
+        from thoughts
+        where embedding is not null
+          and 1 - (embedding <=> $1::vector) > $2
+        order by embedding <=> $1::vector
+        limit $3
+      `;
+      const { rows } = await pool.query(sql, [
+        `[${qEmb.join(",")}]`,
+        threshold,
+        limit,
+      ]);
 
-      if (error) {
-        return {
-          content: [{ type: "text" as const, text: `Search error: ${error.message}` }],
-          isError: true,
-        };
-      }
-
-      if (!data || data.length === 0) {
+      if (!rows.length) {
         return {
           content: [{ type: "text" as const, text: `No thoughts found matching "${query}".` }],
         };
       }
 
-      const results = data.map(
-        (
-          t: {
-            content: string;
-            metadata: Record<string, unknown>;
-            similarity: number;
-            created_at: string;
-          },
-          i: number
-        ) => {
-          const m = t.metadata || {};
-          const parts = [
-            `--- Result ${i + 1} (${(t.similarity * 100).toFixed(1)}% match) ---`,
-            `Captured: ${new Date(t.created_at).toLocaleDateString()}`,
-            `Type: ${m.type || "unknown"}`,
-          ];
-          if (Array.isArray(m.topics) && m.topics.length)
-            parts.push(`Topics: ${(m.topics as string[]).join(", ")}`);
-          if (Array.isArray(m.people) && m.people.length)
-            parts.push(`People: ${(m.people as string[]).join(", ")}`);
-          if (Array.isArray(m.action_items) && m.action_items.length)
-            parts.push(`Actions: ${(m.action_items as string[]).join("; ")}`);
-          parts.push(`\n${t.content}`);
-          return parts.join("\n");
-        }
-      );
+      const results = rows.map((t, i: number) => {
+        const m = (t.metadata || {}) as Record<string, unknown>;
+        const parts = [
+          `--- Result ${i + 1} (${(t.similarity * 100).toFixed(1)}% match) ---`,
+          `Captured: ${new Date(t.created_at).toLocaleDateString()}`,
+          `Type: ${m.type || "unknown"}`,
+        ];
+        if (Array.isArray(m.topics) && m.topics.length)
+          parts.push(`Topics: ${(m.topics as string[]).join(", ")}`);
+        if (Array.isArray(m.people) && m.people.length)
+          parts.push(`People: ${(m.people as string[]).join(", ")}`);
+        if (Array.isArray(m.action_items) && m.action_items.length)
+          parts.push(`Actions: ${(m.action_items as string[]).join("; ")}`);
+        parts.push(`\n${t.content}`);
+        return parts.join("\n");
+      });
 
       return {
         content: [
           {
             type: "text" as const,
-            text: `Found ${data.length} thought(s):\n\n${results.join("\n\n")}`,
+            text: `Found ${rows.length} thought(s):\n\n${results.join("\n\n")}`,
           },
         ],
       };
@@ -154,7 +162,6 @@ server.registerTool(
   }
 );
 
-// Tool 2: List Recent
 server.registerTool(
   "list_thoughts",
   {
@@ -171,50 +178,51 @@ server.registerTool(
   },
   async ({ limit, type, topic, person, days }) => {
     try {
-      let q = supabase
-        .from("thoughts")
-        .select("content, metadata, created_at")
-        .order("created_at", { ascending: false })
-        .limit(limit);
-
-      if (type) q = q.contains("metadata", { type });
-      if (topic) q = q.contains("metadata", { topics: [topic] });
-      if (person) q = q.contains("metadata", { people: [person] });
+      const wheres: string[] = [];
+      const params: unknown[] = [];
+      if (type) {
+        params.push(JSON.stringify({ type }));
+        wheres.push(`metadata @> $${params.length}::jsonb`);
+      }
+      if (topic) {
+        params.push(JSON.stringify({ topics: [topic] }));
+        wheres.push(`metadata @> $${params.length}::jsonb`);
+      }
+      if (person) {
+        params.push(JSON.stringify({ people: [person] }));
+        wheres.push(`metadata @> $${params.length}::jsonb`);
+      }
       if (days) {
         const since = new Date();
         since.setDate(since.getDate() - days);
-        q = q.gte("created_at", since.toISOString());
+        params.push(since.toISOString());
+        wheres.push(`created_at >= $${params.length}`);
       }
+      params.push(limit);
+      const sql = `
+        select content, metadata, created_at
+        from thoughts
+        ${wheres.length ? `where ${wheres.join(" and ")}` : ""}
+        order by created_at desc
+        limit $${params.length}
+      `;
+      const { rows } = await pool.query(sql, params);
 
-      const { data, error } = await q;
-
-      if (error) {
-        return {
-          content: [{ type: "text" as const, text: `Error: ${error.message}` }],
-          isError: true,
-        };
-      }
-
-      if (!data || !data.length) {
+      if (!rows.length) {
         return { content: [{ type: "text" as const, text: "No thoughts found." }] };
       }
 
-      const results = data.map(
-        (
-          t: { content: string; metadata: Record<string, unknown>; created_at: string },
-          i: number
-        ) => {
-          const m = t.metadata || {};
-          const tags = Array.isArray(m.topics) ? (m.topics as string[]).join(", ") : "";
-          return `${i + 1}. [${new Date(t.created_at).toLocaleDateString()}] (${m.type || "??"}${tags ? " - " + tags : ""})\n   ${t.content}`;
-        }
-      );
+      const results = rows.map((t, i: number) => {
+        const m = (t.metadata || {}) as Record<string, unknown>;
+        const tags = Array.isArray(m.topics) ? (m.topics as string[]).join(", ") : "";
+        return `${i + 1}. [${new Date(t.created_at).toLocaleDateString()}] (${m.type || "??"}${tags ? " - " + tags : ""})\n   ${t.content}`;
+      });
 
       return {
         content: [
           {
             type: "text" as const,
-            text: `${data.length} recent thought(s):\n\n${results.join("\n\n")}`,
+            text: `${rows.length} recent thought(s):\n\n${results.join("\n\n")}`,
           },
         ],
       };
@@ -227,7 +235,6 @@ server.registerTool(
   }
 );
 
-// Tool 3: Stats
 server.registerTool(
   "thought_stats",
   {
@@ -237,20 +244,20 @@ server.registerTool(
   },
   async () => {
     try {
-      const { count } = await supabase
-        .from("thoughts")
-        .select("*", { count: "exact", head: true });
+      const { rows: countRows } = await pool.query(
+        `select count(*)::int as count from thoughts`
+      );
+      const total = countRows[0]?.count ?? 0;
 
-      const { data } = await supabase
-        .from("thoughts")
-        .select("metadata, created_at")
-        .order("created_at", { ascending: false });
+      const { rows } = await pool.query(
+        `select metadata, created_at from thoughts order by created_at desc`
+      );
 
       const types: Record<string, number> = {};
       const topics: Record<string, number> = {};
       const people: Record<string, number> = {};
 
-      for (const r of data || []) {
+      for (const r of rows) {
         const m = (r.metadata || {}) as Record<string, unknown>;
         if (m.type) types[m.type as string] = (types[m.type as string] || 0) + 1;
         if (Array.isArray(m.topics))
@@ -265,12 +272,12 @@ server.registerTool(
           .slice(0, 10);
 
       const lines: string[] = [
-        `Total thoughts: ${count}`,
+        `Total thoughts: ${total}`,
         `Date range: ${
-          data?.length
-            ? new Date(data[data.length - 1].created_at).toLocaleDateString() +
+          rows.length
+            ? new Date(rows[rows.length - 1].created_at).toLocaleDateString() +
               " → " +
-              new Date(data[0].created_at).toLocaleDateString()
+              new Date(rows[0].created_at).toLocaleDateString()
             : "N/A"
         }`,
         "",
@@ -298,7 +305,6 @@ server.registerTool(
   }
 );
 
-// Tool 4: Capture Thought
 server.registerTool(
   "capture_thought",
   {
@@ -306,7 +312,9 @@ server.registerTool(
     description:
       "Save a new thought to the Open Brain. Generates an embedding and extracts metadata automatically. Use this when the user wants to save something to their brain directly from any AI client — notes, insights, decisions, or migrated content from other systems.",
     inputSchema: {
-      content: z.string().describe("The thought to capture — a clear, standalone statement that will make sense when retrieved later by any AI"),
+      content: z.string().describe(
+        "The thought to capture — a clear, standalone statement that will make sense when retrieved later by any AI"
+      ),
     },
   },
   async ({ content }) => {
@@ -316,30 +324,25 @@ server.registerTool(
         extractMetadata(content),
       ]);
 
-      const { data: upsertResult, error: upsertError } = await supabase.rpc("upsert_thought", {
-        p_content: content,
-        p_payload: { metadata: { ...metadata, source: "mcp" } },
-      });
+      const enriched = { ...metadata, source: "mcp" };
+      const upsertSql = `select * from upsert_thought($1, $2)`;
+      const { rows } = await pool.query(upsertSql, [
+        content,
+        JSON.stringify({ metadata: enriched }),
+      ]);
+      const thoughtId = rows[0]?.upsert_thought?.id || rows[0]?.id;
 
-      if (upsertError) {
+      if (!thoughtId) {
         return {
-          content: [{ type: "text" as const, text: `Failed to capture: ${upsertError.message}` }],
+          content: [{ type: "text" as const, text: `Failed to capture: no id returned` }],
           isError: true,
         };
       }
 
-      const thoughtId = upsertResult?.id;
-      const { error: embError } = await supabase
-        .from("thoughts")
-        .update({ embedding })
-        .eq("id", thoughtId);
-
-      if (embError) {
-        return {
-          content: [{ type: "text" as const, text: `Failed to save embedding: ${embError.message}` }],
-          isError: true,
-        };
-      }
+      await pool.query(
+        `update thoughts set embedding = $1::vector where id = $2`,
+        [`[${embedding.join(",")}]`, thoughtId]
+      );
 
       const meta = metadata as Record<string, unknown>;
       let confirmation = `Captured as ${meta.type || "thought"}`;
@@ -350,9 +353,7 @@ server.registerTool(
       if (Array.isArray(meta.action_items) && meta.action_items.length)
         confirmation += ` | Actions: ${(meta.action_items as string[]).join("; ")}`;
 
-      return {
-        content: [{ type: "text" as const, text: confirmation }],
-      };
+      return { content: [{ type: "text" as const, text: confirmation }] };
     } catch (err: unknown) {
       return {
         content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
@@ -366,27 +367,32 @@ server.registerTool(
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-brain-key, accept, mcp-session-id",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, x-brain-key, accept, mcp-session-id",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS, DELETE",
 };
 
 const app = new Hono();
 
-// CORS preflight — required for browser/Electron-based clients (Claude Desktop, claude.ai)
-app.options("*", (c) => {
-  return c.text("ok", 200, corsHeaders);
+app.get("/healthz", async (c) => {
+  try {
+    await pool.query("select 1");
+    return c.json({ ok: true }, 200);
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 503);
+  }
 });
 
+app.options("*", (c) => c.text("ok", 200, corsHeaders));
+
 app.all("*", async (c) => {
-  // Accept access key via header OR URL query parameter
-  const provided = c.req.header("x-brain-key") || new URL(c.req.url).searchParams.get("key");
+  const provided =
+    c.req.header("x-brain-key") || new URL(c.req.url).searchParams.get("key");
   if (!provided || provided !== MCP_ACCESS_KEY) {
     return c.json({ error: "Invalid or missing access key" }, 401, corsHeaders);
   }
 
-  // Fix: Claude Desktop connectors don't send the Accept header that
-  // StreamableHTTPTransport requires. Build a patched request if missing.
-  // See: https://github.com/NateBJones-Projects/OB1/issues/33
+  // Claude Desktop connectors omit the SSE Accept header that StreamableHTTPTransport requires.
   if (!c.req.header("accept")?.includes("text/event-stream")) {
     const headers = new Headers(c.req.raw.headers);
     headers.set("Accept", "application/json, text/event-stream");
@@ -394,7 +400,7 @@ app.all("*", async (c) => {
       method: c.req.raw.method,
       headers,
       body: c.req.raw.body,
-      // @ts-ignore -- duplex required for streaming body in Deno
+      // @ts-ignore — duplex required for streaming body in Deno
       duplex: "half",
     });
     Object.defineProperty(c.req, "raw", { value: patched, writable: true });
@@ -405,4 +411,5 @@ app.all("*", async (c) => {
   return transport.handleRequest(c);
 });
 
-Deno.serve(app.fetch);
+const port = Number(Deno.env.get("PORT") || "8080");
+Deno.serve({ port }, app.fetch);
