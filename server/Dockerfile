@@ -17,4 +17,8 @@ RUN deno cache index.ts
 # Cloud Run sends SIGTERM on shutdown; Deno handles it correctly by default.
 EXPOSE 8080
 
-CMD ["deno", "run", "--allow-net", "--allow-env", "index.ts"]
+# --allow-all is fine here: the container is sandboxed by Cloud Run / k8s; Deno's
+# fine-grained perms don't add meaningful defense in depth in this context. We
+# need filesystem read for /cloudsql/<conn>/.s.PGSQL.5432 (the Cloud SQL Auth
+# Proxy unix socket) plus net + env, and listing every flag is brittle.
+CMD ["deno", "run", "--allow-all", "index.ts"]

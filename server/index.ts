@@ -390,7 +390,9 @@ const corsHeaders = {
 
 const app = new Hono();
 
-app.get("/healthz", async (c) => {
+// Note: /healthz is intercepted by Cloud Run's frontend before reaching the
+// container. Use /health instead.
+app.get("/health", async (c) => {
   try {
     await pool.query("select 1");
     return c.json({ ok: true }, 200);
