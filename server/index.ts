@@ -7,15 +7,21 @@
 //   - x-brain-key auth retained verbatim (MCP_ACCESS_KEY env var)
 //   - Cloud Run health endpoint added (/healthz)
 //
-// Environment variables (provided by Cloud Run via Secret Manager):
-//   DATABASE_URL       — postgres://user:pass@host:port/db
-//   GEMINI_API_KEY     — Google AI Studio API key
-//   MCP_ACCESS_KEY     — shared secret for x-brain-key header
+// Environment variables (provided by Cloud Run via Secret Manager + plain env):
+//   DB_HOST            — Cloud SQL Auth Proxy unix socket dir, e.g. /cloudsql/<conn>
+//                          OR a TCP host for local Docker testing
+//   DB_NAME            — database name (e.g. "openbrain")
+//   DB_USER            — db user (e.g. "openbrain_app")
+//   DB_PASSWORD        — secret-mounted from Secret Manager
+//   DB_PORT            — optional, default 5432 (only for TCP host; ignored for socket)
+//   GEMINI_API_KEY     — Google AI Studio API key (secret)
+//   MCP_ACCESS_KEY     — shared secret for x-brain-key header (secret)
 //
 // Optional:
 //   GEMINI_EMBED_MODEL    — default "text-embedding-004"
 //   GEMINI_METADATA_MODEL — default "gemini-2.5-flash"
 //   EMBED_DIMENSIONS      — default 1536 (matches thoughts.embedding column)
+//   PORT                  — default 8080 (Cloud Run convention)
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPTransport } from "@hono/mcp";
@@ -23,7 +29,11 @@ import { Hono } from "hono";
 import { z } from "zod";
 import pg from "pg";
 
-const DATABASE_URL = Deno.env.get("DATABASE_URL")!;
+const DB_HOST = Deno.env.get("DB_HOST")!;
+const DB_NAME = Deno.env.get("DB_NAME")!;
+const DB_USER = Deno.env.get("DB_USER")!;
+const DB_PASSWORD = Deno.env.get("DB_PASSWORD")!;
+const DB_PORT = Number(Deno.env.get("DB_PORT") || "5432");
 const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY")!;
 const MCP_ACCESS_KEY = Deno.env.get("MCP_ACCESS_KEY")!;
 
@@ -33,8 +43,14 @@ const EMBED_DIMENSIONS = Number(Deno.env.get("EMBED_DIMENSIONS") || "1536");
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
+// pg accepts a unix socket dir via the `host` field — Cloud Run mounts the
+// Cloud SQL Auth Proxy at /cloudsql/<connection-name>/.
 const pool = new pg.Pool({
-  connectionString: DATABASE_URL,
+  host: DB_HOST,
+  port: DB_HOST.startsWith("/") ? undefined : DB_PORT,
+  database: DB_NAME,
+  user: DB_USER,
+  password: DB_PASSWORD,
   max: 5,
   idleTimeoutMillis: 30_000,
 });
