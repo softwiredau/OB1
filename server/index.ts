@@ -37,7 +37,7 @@ const DB_PORT = Number(Deno.env.get("DB_PORT") || "5432");
 const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY")!;
 const MCP_ACCESS_KEY = Deno.env.get("MCP_ACCESS_KEY")!;
 
-const GEMINI_EMBED_MODEL = Deno.env.get("GEMINI_EMBED_MODEL") || "text-embedding-004";
+const GEMINI_EMBED_MODEL = Deno.env.get("GEMINI_EMBED_MODEL") || "gemini-embedding-001";
 const GEMINI_METADATA_MODEL = Deno.env.get("GEMINI_METADATA_MODEL") || "gemini-2.5-flash";
 const EMBED_DIMENSIONS = Number(Deno.env.get("EMBED_DIMENSIONS") || "1536");
 
