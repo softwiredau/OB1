@@ -81,7 +81,15 @@ async function extractMetadata(text: string): Promise<Record<string, unknown>> {
 - "dates_mentioned": array of dates YYYY-MM-DD (empty if none)
 - "topics": array of 1-3 short topic tags (always at least one)
 - "type": one of "observation", "task", "idea", "reference", "person_note"
-Only extract what's explicitly there.`;
+- "importance": integer 1-5, how much this should outrank a near-equal semantic match later.
+  5 = a hard rule, a decision, or a trap that will bite again (a named failure signature,
+      "never do X", a convention someone must follow)
+  4 = a durable fact or preference that changes what you do
+  3 = ordinary observation worth keeping (DEFAULT — use this when unsure)
+  2 = narrow or situational; true but rarely load-bearing
+  1 = ephemeral status, routine noise, or a platitude that would be true of anyone on any day
+Only extract what's explicitly there. Do not inflate importance: most thoughts are 3.
+A statement that would be true of anyone, on any day, is a 1 regardless of how wise it sounds.`;
 
   const r = await fetch(url, {
     method: "POST",
@@ -106,6 +114,19 @@ Only extract what's explicitly there.`;
 
 // --- MCP Server ---
 
+// Shape returned by the thought queries. `pg` gives back `any` rows, so this is the
+// one place the columns are named — keep it in step with the selects below.
+interface ThoughtRow {
+  id: string;
+  content: string;
+  metadata: Record<string, unknown> | null;
+  created_at: string | Date;
+  similarity?: number;
+  importance?: number;
+  rank?: number;
+  type?: string | null;
+}
+
 const server = new McpServer({ name: "open-brain", version: "1.0.0" });
 
 server.registerTool(
@@ -123,13 +144,21 @@ server.registerTool(
   async ({ query, limit, threshold }) => {
     try {
       const qEmb = await getEmbedding(query);
+      // Rank = similarity, nudged by importance. The nudge is deliberately small
+      // (importance 1..5 maps to -0.02..+0.04) so a genuinely better semantic match
+      // always beats a merely important one — importance only breaks near-ties.
+      // Superseded thoughts drop out entirely; that is what makes supersede_thought
+      // worth using instead of delete.
       const sql = `
         select id, content, metadata, created_at,
-               1 - (embedding <=> $1::vector) as similarity
+               1 - (embedding <=> $1::vector) as similarity,
+               importance,
+               (1 - (embedding <=> $1::vector)) + ((coalesce(importance, 3) - 3) * 0.02) as rank
         from thoughts
         where embedding is not null
+          and status is distinct from 'superseded'
           and 1 - (embedding <=> $1::vector) > $2
-        order by embedding <=> $1::vector
+        order by rank desc
         limit $3
       `;
       const { rows } = await pool.query(sql, [
@@ -144,10 +173,10 @@ server.registerTool(
         };
       }
 
-      const results = rows.map((t, i: number) => {
+      const results = rows.map((t: ThoughtRow, i: number) => {
         const m = (t.metadata || {}) as Record<string, unknown>;
         const parts = [
-          `--- Result ${i + 1} (${(t.similarity * 100).toFixed(1)}% match) ---`,
+          `--- Result ${i + 1} (${((t.similarity ?? 0) * 100).toFixed(1)}% match) ---`,
           `Captured: ${new Date(t.created_at).toLocaleDateString()}`,
           `Type: ${m.type || "unknown"}`,
         ];
@@ -228,7 +257,7 @@ server.registerTool(
         return { content: [{ type: "text" as const, text: "No thoughts found." }] };
       }
 
-      const results = rows.map((t, i: number) => {
+      const results = rows.map((t: ThoughtRow, i: number) => {
         const m = (t.metadata || {}) as Record<string, unknown>;
         const tags = Array.isArray(m.topics) ? (m.topics as string[]).join(", ") : "";
         return `${i + 1}. [${new Date(t.created_at).toLocaleDateString()}] (${m.type || "??"}${tags ? " - " + tags : ""})\n   ${t.content}`;
@@ -355,9 +384,24 @@ server.registerTool(
         };
       }
 
+      // upsert_thought only writes content + the metadata jsonb, so type/importance
+      // would stay buried in the blob where the ranking can't see them. Promote them
+      // to real columns here. Clamp importance: the model is asked for 1-5 and a bad
+      // parse must not silently skew ranking.
+      const rawImp = Number((metadata as Record<string, unknown>).importance);
+      const importance = Number.isFinite(rawImp) ? Math.min(5, Math.max(1, Math.round(rawImp))) : 3;
+      const thoughtType = typeof (metadata as Record<string, unknown>).type === "string"
+        ? (metadata as Record<string, unknown>).type
+        : null;
+
       await pool.query(
-        `update thoughts set embedding = $1::vector where id = $2`,
-        [`[${embedding.join(",")}]`, thoughtId]
+        `update thoughts
+            set embedding = $1::vector,
+                importance = $2,
+                type = coalesce($3, type),
+                source_type = coalesce(source_type, 'mcp')
+          where id = $4`,
+        [`[${embedding.join(",")}]`, importance, thoughtType, thoughtId]
       );
 
       const meta = metadata as Record<string, unknown>;
@@ -370,6 +414,100 @@ server.registerTool(
         confirmation += ` | Actions: ${(meta.action_items as string[]).join("; ")}`;
 
       return { content: [{ type: "text" as const, text: confirmation }] };
+    } catch (err: unknown) {
+      return {
+        content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+server.registerTool(
+  "delete_thought",
+  {
+    title: "Delete Thought",
+    description:
+      "Permanently delete a thought by its UUID. Use when a thought is a duplicate, a test entry, factually wrong, or was captured in error. Get the id from search_thoughts or list_thoughts first. This cannot be undone — prefer supersede_thought when the thought is merely out of date, because that keeps the history.",
+    inputSchema: {
+      id: z.string().describe("The thought's UUID, as returned by search_thoughts or list_thoughts"),
+      reason: z.string().optional().describe("Why it is being deleted — logged, not stored"),
+    },
+  },
+  async ({ id, reason }) => {
+    try {
+      // Pre-flight fetch so the confirmation says what was actually removed. A bare
+      // "deleted" on a wrong id is indistinguishable from a no-op.
+      const { rows: found } = await pool.query(
+        `select content, created_at from thoughts where id = $1`,
+        [id]
+      );
+      if (!found.length) {
+        return {
+          content: [{ type: "text" as const, text: `No thought with id ${id} — nothing deleted.` }],
+          isError: true,
+        };
+      }
+      const preview = String(found[0].content).slice(0, 120);
+
+      const { rowCount } = await pool.query(`delete from thoughts where id = $1`, [id]);
+      if (!rowCount) {
+        return {
+          content: [{ type: "text" as const, text: `Delete affected 0 rows for ${id}.` }],
+          isError: true,
+        };
+      }
+      console.error(`[delete_thought] ${id} — ${reason ?? "no reason given"}`);
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Deleted ${id} (captured ${new Date(found[0].created_at).toISOString().slice(0, 10)}): "${preview}${preview.length === 120 ? "…" : ""}"`,
+        }],
+      };
+    } catch (err: unknown) {
+      return {
+        content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+server.registerTool(
+  "supersede_thought",
+  {
+    title: "Supersede Thought",
+    description:
+      "Mark a thought as superseded by a newer one, without deleting it. Use when a fact changed rather than was wrong — the old thought stops appearing in search but the history survives. Superseded thoughts are excluded from search_thoughts by default.",
+    inputSchema: {
+      id: z.string().describe("UUID of the thought that is now out of date"),
+      superseded_by: z.string().optional().describe("UUID of the thought that replaces it, if there is one"),
+      reason: z.string().optional().describe("What changed"),
+    },
+  },
+  async ({ id, superseded_by, reason }) => {
+    try {
+      const { rows } = await pool.query(
+        `update thoughts
+            set status = 'superseded',
+                status_updated_at = now(),
+                metadata = metadata || $2::jsonb
+          where id = $1
+          returning content`,
+        [id, JSON.stringify({ superseded_by: superseded_by ?? null, superseded_reason: reason ?? null })]
+      );
+      if (!rows.length) {
+        return {
+          content: [{ type: "text" as const, text: `No thought with id ${id}.` }],
+          isError: true,
+        };
+      }
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Superseded ${id}: "${String(rows[0].content).slice(0, 100)}…"${superseded_by ? ` → ${superseded_by}` : ""}. It stays in the store but drops out of search.`,
+        }],
+      };
     } catch (err: unknown) {
       return {
         content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
