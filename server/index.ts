@@ -125,6 +125,7 @@ interface ThoughtRow {
   importance?: number;
   rank?: number;
   type?: string | null;
+  status?: string | null;
 }
 
 const server = new McpServer({ name: "open-brain", version: "1.0.0" });
@@ -177,8 +178,11 @@ server.registerTool(
         const m = (t.metadata || {}) as Record<string, unknown>;
         const parts = [
           `--- Result ${i + 1} (${((t.similarity ?? 0) * 100).toFixed(1)}% match) ---`,
+          // id is required by delete_thought / supersede_thought. Without it here
+          // those tools are unusable: nothing else hands an agent a UUID.
+          `id: ${t.id}`,
           `Captured: ${new Date(t.created_at).toLocaleDateString()}`,
-          `Type: ${m.type || "unknown"}`,
+          `Type: ${m.type || "unknown"}${t.importance != null ? ` | importance: ${t.importance}` : ""}`,
         ];
         if (Array.isArray(m.topics) && m.topics.length)
           parts.push(`Topics: ${(m.topics as string[]).join(", ")}`);
@@ -245,7 +249,7 @@ server.registerTool(
       }
       params.push(limit);
       const sql = `
-        select content, metadata, created_at
+        select id, content, metadata, created_at, importance, status
         from thoughts
         ${wheres.length ? `where ${wheres.join(" and ")}` : ""}
         order by created_at desc
@@ -260,7 +264,10 @@ server.registerTool(
       const results = rows.map((t: ThoughtRow, i: number) => {
         const m = (t.metadata || {}) as Record<string, unknown>;
         const tags = Array.isArray(m.topics) ? (m.topics as string[]).join(", ") : "";
-        return `${i + 1}. [${new Date(t.created_at).toLocaleDateString()}] (${m.type || "??"}${tags ? " - " + tags : ""})\n   ${t.content}`;
+        // id first: delete_thought / supersede_thought take a UUID and this is
+        // one of only two places an agent can get one.
+        const flags = [t.importance != null ? `imp ${t.importance}` : "", t.status ?? ""].filter(Boolean).join(" ");
+        return `${i + 1}. [${new Date(t.created_at).toLocaleDateString()}] (${m.type || "??"}${tags ? " - " + tags : ""}${flags ? " | " + flags : ""})\n   id: ${t.id}\n   ${t.content}`;
       });
 
       return {
