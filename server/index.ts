@@ -80,7 +80,13 @@ async function extractMetadata(text: string): Promise<Record<string, unknown>> {
 - "action_items": array of implied to-dos (empty if none)
 - "dates_mentioned": array of dates YYYY-MM-DD (empty if none)
 - "topics": array of 1-3 short topic tags (always at least one)
-- "type": one of "observation", "task", "idea", "reference", "person_note"
+- "type": one of "design principle", "operating principle", "decision", "lesson",
+  "pattern", "anti-pattern", "observation", "task", "idea", "reference", "person_note".
+  Use "design principle" or "operating principle" ONLY for a standing rule stated as
+  always applying — one that should shape later decisions rather than record a single
+  one. These two rank above every other type in retrieval, so a one-off decision, a
+  lesson from one incident, or an observation must NOT be typed as a principle.
+  If the thought says which type it is, use that.
 - "importance": integer 1-5, how much this should outrank a near-equal semantic match later.
   5 = a hard rule, a decision, or a trap that will bite again (a named failure signature,
       "never do X", a convention someone must follow)
@@ -125,8 +131,13 @@ interface ThoughtRow {
   importance?: number;
   rank?: number;
   type?: string | null;
+  is_principle?: boolean;
   status?: string | null;
 }
+
+// The top retrieval tier. Kept lowercase — the comparison lowercases `type`, so a
+// capture that writes "Design Principle" still lands in the tier.
+const PRINCIPLE_TYPES = ["design principle", "operating principle"];
 
 const server = new McpServer({ name: "open-brain", version: "1.0.0" });
 
@@ -145,27 +156,40 @@ server.registerTool(
   async ({ query, limit, threshold }) => {
     try {
       const qEmb = await getEmbedding(query);
-      // Rank = similarity, nudged by importance. The nudge is deliberately small
+      // Two-tier sort.
+      //
+      // Tier 1 — principles first. Design and operating principles are the standing
+      // rules that should shape every downstream decision, so they outrank other
+      // types outright rather than by a weight (James, 2026-07-29). A ranker leaning
+      // on similarity and recency systematically under-surfaces exactly the memories
+      // that should surface first. The threshold still applies, so only principles
+      // relevant to the query jump the queue.
+      //
+      // Tier 2 — similarity, nudged by importance. The nudge is deliberately small
       // (importance 1..5 maps to -0.02..+0.04) so a genuinely better semantic match
       // always beats a merely important one — importance only breaks near-ties.
+      //
       // Superseded thoughts drop out entirely; that is what makes supersede_thought
       // worth using instead of delete.
       const sql = `
         select id, content, metadata, created_at,
                1 - (embedding <=> $1::vector) as similarity,
                importance,
+               type,
+               (lower(type) = any($4::text[])) as is_principle,
                (1 - (embedding <=> $1::vector)) + ((coalesce(importance, 3) - 3) * 0.02) as rank
         from thoughts
         where embedding is not null
           and status is distinct from 'superseded'
           and 1 - (embedding <=> $1::vector) > $2
-        order by rank desc
+        order by is_principle desc, rank desc
         limit $3
       `;
       const { rows } = await pool.query(sql, [
         `[${qEmb.join(",")}]`,
         threshold,
         limit,
+        PRINCIPLE_TYPES,
       ]);
 
       if (!rows.length) {
@@ -182,7 +206,9 @@ server.registerTool(
           // those tools are unusable: nothing else hands an agent a UUID.
           `id: ${t.id}`,
           `Captured: ${new Date(t.created_at).toLocaleDateString()}`,
-          `Type: ${m.type || "unknown"}${t.importance != null ? ` | importance: ${t.importance}` : ""}`,
+          // The PRINCIPLE marker makes the tier visible. Without it a reader can't
+          // tell whether a top hit won on merit or on precedence.
+          `Type: ${m.type || "unknown"}${t.is_principle ? " | PRINCIPLE (ranked first)" : ""}${t.importance != null ? ` | importance: ${t.importance}` : ""}`,
         ];
         if (Array.isArray(m.topics) && m.topics.length)
           parts.push(`Topics: ${(m.topics as string[]).join(", ")}`);
