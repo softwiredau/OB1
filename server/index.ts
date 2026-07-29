@@ -139,6 +139,7 @@ interface ThoughtRow {
   similarity?: number;
   importance?: number;
   rank?: number;
+  quality_score?: number;
   type?: string | null;
   is_principle?: boolean;
   status?: string | null;
@@ -231,7 +232,16 @@ server.registerTool(
                -- FIRST on DESC, so without this every untyped thought leapfrogs
                -- the whole corpus. Shipped without it once; it made retrieval worse.
                coalesce(lower(type) = any($4::text[]), false) as is_principle,
-               (1 - (embedding <=> $1::vector)) + ((coalesce(importance, 3) - 3) * 0.02) as rank
+               quality_score,
+               -- rank = similarity, nudged by importance, then by earned evidence.
+               -- quality_score moves +1 per Applied and -2 per Wrong rating, so
+               -- (score-50)*0.002 is at most +-0.1 after many ratings: a thought
+               -- has to be repeatedly useful to win a tie, and can never beat a
+               -- genuinely better semantic match. Before this, the column was
+               -- written by nobody and read by nobody.
+               (1 - (embedding <=> $1::vector))
+                 + ((coalesce(importance, 3) - 3) * 0.02)
+                 + ((coalesce(quality_score, 50) - 50) * 0.002) as rank
         from thoughts
         where embedding is not null
           and status is distinct from 'superseded'
