@@ -151,7 +151,6 @@ const FOUR_LANGUAGES = ["boardroom", "delivery", "process", "code"];
 const DOMAINS = ["softwired", "personal", "both"];
 // CAPTURE-CONVENTIONS source vocabulary. "mcp" is the fallback for a client
 // that does not say who it is.
-const SOURCES = ["ray", "claude-code", "claude-desktop", "claude-web", "gemini", "copilot", "manual", "mcp"] as const;
 const LINES = ["above", "below", "both"];
 
 /**
@@ -188,6 +187,7 @@ function normaliseMetadata(
   return { metadata: m, filled };
 }
 
+const SOURCES = ["ray", "claude-code", "claude-desktop", "claude-web", "gemini", "copilot", "manual", "mcp"] as const;
 const PRINCIPLE_TYPES = ["design principle", "operating principle"];
 
 const server = new McpServer({ name: "open-brain", version: "1.0.0" });
@@ -202,9 +202,12 @@ server.registerTool(
       query: z.string().describe("What to search for"),
       limit: z.number().optional().default(10),
       threshold: z.number().optional().default(0.5),
+      source: z.enum(SOURCES).optional().describe(
+        "Which tool is searching. Recorded against the retrieval so ratings can be attributed per client. Defaults to 'unknown'."
+      ),
     },
   },
-  async ({ query, limit, threshold }) => {
+  async ({ query, limit, threshold, source }) => {
     try {
       const qEmb = await getEmbedding(query);
       // Two-tier sort.
@@ -255,6 +258,18 @@ server.registerTool(
         limit,
         PRINCIPLE_TYPES,
       ]);
+
+      // Record what SURFACED, for the rating queue. Server-side because the
+      // client-side capture hook only exists in Claude Code on one machine —
+      // Desktop, Ray, Gemini and the web client have no hook and no transcript,
+      // and they all come through here. Fire-and-forget: a logging failure must
+      // never fail a search.
+      pool.query(
+        `insert into retrievals (source, query, returned_ids, returned_n)
+         values ($1, $2, $3::uuid[], $4)`,
+        [source ?? "unknown", query.slice(0, 2000),
+         rows.map((r: ThoughtRow) => r.id), rows.length],
+      ).catch(() => {});
 
       if (!rows.length) {
         return {
