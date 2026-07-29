@@ -176,7 +176,11 @@ server.registerTool(
                1 - (embedding <=> $1::vector) as similarity,
                importance,
                type,
-               (lower(type) = any($4::text[])) as is_principle,
+               -- coalesce is load-bearing: 107 of 271 rows have a null type, and
+               -- lower(null) = any(...) is NULL rather than false. Postgres sorts NULLs
+               -- FIRST on DESC, so without this every untyped thought leapfrogs
+               -- the whole corpus. Shipped without it once; it made retrieval worse.
+               coalesce(lower(type) = any($4::text[]), false) as is_principle,
                (1 - (embedding <=> $1::vector)) + ((coalesce(importance, 3) - 3) * 0.02) as rank
         from thoughts
         where embedding is not null
