@@ -87,6 +87,13 @@ async function extractMetadata(text: string): Promise<Record<string, unknown>> {
   one. These two rank above every other type in retrieval, so a one-off decision, a
   lesson from one incident, or an observation must NOT be typed as a principle.
   If the thought says which type it is, use that.
+- "domain": "softwired" | "personal" | "both" — which life this belongs to.
+- "language": one of the Four Languages, REQUIRED when domain is softwired or both:
+    "boardroom" (strategy, ROI, investment), "delivery" (governance, decision rights,
+    escalation), "process" (business analysis, operating models, requirements),
+    "code" (engineering, platform, execution).
+- "line": "above" | "below" | "both" — above or below the line.
+- "entities": array of people, projects, clients or systems referenced (empty if none).
 - "importance": integer 1-5, how much this should outrank a near-equal semantic match later.
   5 = a hard rule, a decision, or a trap that will bite again (a named failure signature,
       "never do X", a convention someone must follow)
@@ -94,6 +101,8 @@ async function extractMetadata(text: string): Promise<Record<string, unknown>> {
   3 = ordinary observation worth keeping (DEFAULT — use this when unsure)
   2 = narrow or situational; true but rarely load-bearing
   1 = ephemeral status, routine noise, or a platitude that would be true of anyone on any day
+If the thought states any of these fields inline (e.g. a trailing "domain: softwired,
+language: code" line), use the stated value over your own inference.
 Only extract what's explicitly there. Do not inflate importance: most thoughts are 3.
 A statement that would be true of anyone, on any day, is a 1 regardless of how wise it sounds.`;
 
@@ -107,14 +116,14 @@ A statement that would be true of anyone, on any day, is a 1 regardless of how w
     }),
   });
   if (!r.ok) {
-    return { topics: ["uncategorized"], type: "observation" };
+    return { topics: ["uncategorized"], type: "observation", domain: "softwired" };
   }
   const d = await r.json();
   try {
     const raw = d.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}";
     return JSON.parse(raw);
   } catch {
-    return { topics: ["uncategorized"], type: "observation" };
+    return { topics: ["uncategorized"], type: "observation", domain: "softwired" };
   }
 }
 
@@ -137,6 +146,47 @@ interface ThoughtRow {
 
 // The top retrieval tier. Kept lowercase — the comparison lowercases `type`, so a
 // capture that writes "Design Principle" still lands in the tier.
+const FOUR_LANGUAGES = ["boardroom", "delivery", "process", "code"];
+const DOMAINS = ["softwired", "personal", "both"];
+// CAPTURE-CONVENTIONS source vocabulary. "mcp" is the fallback for a client
+// that does not say who it is.
+const SOURCES = ["ray", "claude-code", "claude-desktop", "claude-web", "gemini", "copilot", "manual", "mcp"] as const;
+const LINES = ["above", "below", "both"];
+
+/**
+ * Force a capture into the shape CAPTURE-CONVENTIONS requires, and report what
+ * had to be filled. `filled` is the honesty channel: a defaulted field is a
+ * guess, and a guess nobody sees is how 272 thoughts ended up untagged.
+ */
+function normaliseMetadata(
+  raw: Record<string, unknown>,
+): { metadata: Record<string, unknown>; filled: string[] } {
+  const m = { ...raw };
+  const filled: string[] = [];
+
+  const pick = (key: string, allowed: string[], fallback: string) => {
+    const v = typeof m[key] === "string" ? (m[key] as string).toLowerCase().trim() : "";
+    if (allowed.includes(v)) { m[key] = v; return; }
+    m[key] = fallback;
+    filled.push(`${key}=${fallback}`);
+  };
+
+  // Softwired is the working default: this store exists for that work, and a
+  // mis-tagged domain is recoverable where a missing one is not filterable.
+  pick("domain", DOMAINS, "softwired");
+
+  if (m.domain === "softwired" || m.domain === "both") {
+    pick("language", FOUR_LANGUAGES, "code");
+    pick("line", LINES, "below");
+    if (!Array.isArray(m.entities)) { m.entities = []; filled.push("entities=[]"); }
+  }
+
+  // The server owns the clock; a client-supplied timestamp is not worth trusting.
+  m.captured_at = new Date().toISOString();
+
+  return { metadata: m, filled };
+}
+
 const PRINCIPLE_TYPES = ["design principle", "operating principle"];
 
 const server = new McpServer({ name: "open-brain", version: "1.0.0" });
@@ -212,7 +262,11 @@ server.registerTool(
           `Captured: ${new Date(t.created_at).toLocaleDateString()}`,
           // The PRINCIPLE marker makes the tier visible. Without it a reader can't
           // tell whether a top hit won on merit or on precedence.
-          `Type: ${m.type || "unknown"}${t.is_principle ? " | PRINCIPLE (ranked first)" : ""}${t.importance != null ? ` | importance: ${t.importance}` : ""}`,
+          // The column is what the tier sorts on; the blob is what the extractor
+          // wrote. Showing the blob made a promoted thought print its old type
+          // beside the PRINCIPLE marker. Column wins, blob is the fallback for
+          // rows predating the column.
+          `Type: ${t.type || m.type || "unknown"}${t.is_principle ? " | PRINCIPLE (ranked first)" : ""}${t.importance != null ? ` | importance: ${t.importance}` : ""}`,
         ];
         if (Array.isArray(m.topics) && m.topics.length)
           parts.push(`Topics: ${(m.topics as string[]).join(", ")}`);
@@ -397,16 +451,32 @@ server.registerTool(
       content: z.string().describe(
         "The thought to capture — a clear, standalone statement that will make sense when retrieved later by any AI"
       ),
+      source: z.enum(SOURCES).optional().describe(
+        "Which tool is capturing this. The server cannot infer it — pass it so retrieval can filter by origin. Defaults to 'mcp'."
+      ),
     },
   },
-  async ({ content }) => {
+  async ({ content, source }) => {
     try {
       const [embedding, metadata] = await Promise.all([
         getEmbedding(content),
         extractMetadata(content),
       ]);
 
-      const enriched = { ...metadata, source: "mcp" };
+      // CAPTURE-CONVENTIONS v2. Every thought must carry domain, source and
+      // captured_at, and softwired thoughts must also carry language, line and
+      // entities. v1 left this to the client and 0 of 272 thoughts ended up with
+      // a domain or a language, so the Four Languages taxonomy was never
+      // populated at all.
+      //
+      // The conventions doc says v2 would REJECT captures missing required
+      // fields. Rejecting is wrong here: extraction happens server-side, so a
+      // rejection would be the server refusing its own miss, and the thought
+      // would be lost. Instead the server guarantees the shape — derive what it
+      // knows, default the rest, and name every field it had to fill in the
+      // response so a bad default is visible rather than silent.
+      const { metadata: normalised, filled } = normaliseMetadata(metadata);
+      const enriched = { ...normalised, source: (source ?? "mcp") };
       const upsertSql = `select * from upsert_thought($1, $2)`;
       const { rows } = await pool.query(upsertSql, [
         content,
@@ -441,14 +511,20 @@ server.registerTool(
         [`[${embedding.join(",")}]`, importance, thoughtType, thoughtId]
       );
 
-      const meta = metadata as Record<string, unknown>;
+      // Report the normalised metadata, not the raw extraction — otherwise the
+      // confirmation describes a thought that was never stored.
+      const meta = normalised as Record<string, unknown>;
       let confirmation = `Captured as ${meta.type || "thought"}`;
+      confirmation += ` [${meta.domain}/${meta.language ?? "n-a"}]`;
       if (Array.isArray(meta.topics) && meta.topics.length)
         confirmation += ` — ${(meta.topics as string[]).join(", ")}`;
       if (Array.isArray(meta.people) && meta.people.length)
         confirmation += ` | People: ${(meta.people as string[]).join(", ")}`;
       if (Array.isArray(meta.action_items) && meta.action_items.length)
         confirmation += ` | Actions: ${(meta.action_items as string[]).join("; ")}`;
+      // A defaulted field is a guess. Say so, or the guess becomes the record.
+      if (filled.length)
+        confirmation += `\n⚠ defaulted (extraction did not supply): ${filled.join(", ")}`;
 
       return { content: [{ type: "text" as const, text: confirmation }] };
     } catch (err: unknown) {
