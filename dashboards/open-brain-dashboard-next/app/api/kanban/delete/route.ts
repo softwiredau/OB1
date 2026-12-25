@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, AuthError } from "@/lib/auth";
 import { deleteThought } from "@/lib/api";
+import { ApiUrlError, parsePositiveIntId } from "@/lib/api-url";
 
 export async function POST(request: NextRequest) {
   let apiKey: string;
@@ -16,14 +17,20 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const { thoughtId } = body;
 
-    if (!thoughtId || typeof thoughtId !== "number") {
-      return NextResponse.json(
-        { error: "thoughtId (number) is required" },
-        { status: 400 }
-      );
+    let id: number;
+    try {
+      id = parsePositiveIntId(thoughtId, "thought id");
+    } catch (err) {
+      if (err instanceof ApiUrlError) {
+        return NextResponse.json(
+          { error: "thoughtId (number) is required" },
+          { status: 400 }
+        );
+      }
+      throw err;
     }
 
-    await deleteThought(apiKey, thoughtId);
+    await deleteThought(apiKey, id);
     return NextResponse.json({ success: true });
   } catch (err) {
     return NextResponse.json(

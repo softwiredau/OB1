@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { getSession } from "@/lib/auth";
+import { buildApiUrl } from "@/lib/api-url";
 import { LoginForm } from "./LoginForm";
 
 async function loginAction(formData: FormData) {
@@ -11,9 +12,8 @@ async function loginAction(formData: FormData) {
   }
 
   // Validate key against health endpoint
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL;
   try {
-    const res = await fetch(`${apiUrl}/health`, {
+    const res = await fetch(buildApiUrl("/health"), {
       headers: { "x-brain-key": apiKey },
     });
     if (!res.ok) {
