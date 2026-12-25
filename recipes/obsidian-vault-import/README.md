@@ -148,7 +148,7 @@ python import-obsidian.py /path/to/vault --skip-folders "Archive,Files,patterns"
 
 ## Secret Detection
 
-The script scans each thought for potential secrets before embedding or inserting. Thoughts containing API keys, tokens, passwords, or connection strings are skipped and logged — they never reach your database.
+The script scans each thought for potential secrets before embedding or inserting. Thoughts containing API keys, tokens, passwords, or connection strings are skipped — they never reach your database. Skip logs name the note path and the matched pattern type only; credential values themselves are redacted from console output, including `--verbose` sample previews.
 
 Detected patterns include:
 - API keys (OpenAI, OpenRouter, AWS, GitHub, Supabase)

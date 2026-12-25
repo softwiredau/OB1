@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { isSafeWikiSlug } from "@/wiki-safe";
 
 export const dynamic = "force-dynamic";
 
@@ -22,7 +23,7 @@ export default async function WikiArticlePage({
   // Add your dashboard's auth guard here.
   // e.g. await requireSessionOrRedirect();
   const { slug } = await params;
-  if (!/^[a-zA-Z0-9_-]+$/.test(slug)) notFound();
+  if (!isSafeWikiSlug(slug)) notFound();
 
   const filePath = join(process.cwd(), "public", "data", "wiki", `${slug}.md`);
   if (!existsSync(filePath)) notFound();
@@ -65,7 +66,9 @@ export default async function WikiArticlePage({
       </div>
 
       <div className="prose prose-invert prose-sm max-w-none prose-headings:text-text-primary prose-p:text-text-secondary prose-p:leading-relaxed prose-a:text-violet prose-strong:text-text-primary prose-blockquote:border-violet/40 prose-blockquote:text-text-secondary">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{body}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
+          {body}
+        </ReactMarkdown>
       </div>
     </article>
   );

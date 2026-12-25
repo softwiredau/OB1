@@ -7,6 +7,7 @@ import {
   GenerateAutobiographyButton,
   type GenerateAutobiographyActionState,
 } from "@/components/GenerateAutobiographyButton";
+import { isSafeWikiSlug, wikiArticleHref } from "@/wiki-safe";
 
 export const dynamic = "force-dynamic";
 
@@ -43,12 +44,16 @@ function readArticles(): WikiArticleMeta[] {
   if (!existsSync(dir)) return [];
   const files = readdirSync(dir)
     .filter((f) => f.endsWith(".md") && f !== "INDEX.md")
+    .filter((f) => isSafeWikiSlug(f.replace(/\.md$/, "")))
     .sort();
   return files.map((f) => parseArticle(join(dir, f), f));
 }
 
 function parseArticle(filePath: string, filename: string): WikiArticleMeta {
   const slug = filename.replace(/\.md$/, "");
+  if (!isSafeWikiSlug(slug)) {
+    throw new Error("Unsafe wiki slug rejected");
+  }
   const raw = readFileSync(filePath, "utf8");
   const size_bytes = statSync(filePath).size;
 
@@ -164,40 +169,44 @@ export default async function WikiIndexPage() {
         </div>
       ) : (
         <div className="grid gap-3 md:grid-cols-2">
-          {articles.map((a) => (
-            <Link
-              key={a.slug}
-              href={`/wiki/${a.slug}`}
-              className="bg-bg-surface border border-border rounded-lg p-4 hover:border-violet/40 transition-colors"
-            >
-              <div className="flex items-baseline justify-between gap-2 mb-1">
-                <span className="font-medium text-text-primary truncate">
-                  {a.title}
-                </span>
-                <span className="text-[10px] uppercase tracking-wide text-text-muted shrink-0">
-                  {a.type ?? "wiki"}
-                </span>
-              </div>
-              {a.excerpt && (
-                <p className="text-xs text-text-secondary line-clamp-2 leading-snug mb-2">
-                  {a.excerpt}
-                </p>
-              )}
-              <div className="flex items-center gap-2 text-[10px] text-text-muted">
-                {a.generated_at && (
-                  <span>gen {a.generated_at.slice(0, 10)}</span>
+          {articles.map((a) => {
+            const href = wikiArticleHref(a.slug);
+            if (!href) return null;
+            return (
+              <Link
+                key={encodeURIComponent(a.slug)}
+                href={href}
+                className="bg-bg-surface border border-border rounded-lg p-4 hover:border-violet/40 transition-colors"
+              >
+                <div className="flex items-baseline justify-between gap-2 mb-1">
+                  <span className="font-medium text-text-primary truncate">
+                    {a.title}
+                  </span>
+                  <span className="text-[10px] uppercase tracking-wide text-text-muted shrink-0">
+                    {a.type ?? "wiki"}
+                  </span>
+                </div>
+                {a.excerpt && (
+                  <p className="text-xs text-text-secondary line-clamp-2 leading-snug mb-2">
+                    {a.excerpt}
+                  </p>
                 )}
-                {a.source_count && (
-                  <>
-                    <span className="text-text-muted/50">/</span>
-                    <span>{a.source_count.toLocaleString()} sources</span>
-                  </>
-                )}
-                <span className="text-text-muted/50">/</span>
-                <span>{(a.size_bytes / 1024).toFixed(1)} KB</span>
-              </div>
-            </Link>
-          ))}
+                <div className="flex items-center gap-2 text-[10px] text-text-muted">
+                  {a.generated_at && (
+                    <span>gen {a.generated_at.slice(0, 10)}</span>
+                  )}
+                  {a.source_count && (
+                    <>
+                      <span className="text-text-muted/50">/</span>
+                      <span>{a.source_count.toLocaleString()} sources</span>
+                    </>
+                  )}
+                  <span className="text-text-muted/50">/</span>
+                  <span>{(a.size_bytes / 1024).toFixed(1)} KB</span>
+                </div>
+              </Link>
+            );
+          })}
         </div>
       )}
     </div>

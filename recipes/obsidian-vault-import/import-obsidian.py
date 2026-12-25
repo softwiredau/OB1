@@ -63,7 +63,7 @@ MAX_RETRIES = 3
 RETRY_BACKOFF = 2  # seconds, doubles each retry
 
 # Secret detection patterns — (label, compiled regex)
-SECRET_PATTERNS = [
+CREDENTIAL_PATTERNS = [
     ("OpenAI/OpenRouter API key", re.compile(r'sk-(?:or-v1-|proj-|live-)?[a-zA-Z0-9]{20,}')),
     ("JWT token", re.compile(r'eyJ[a-zA-Z0-9_-]{20,}\.[a-zA-Z0-9_-]{20,}')),
     ("GitHub token", re.compile(r'gh[ps]_[a-zA-Z0-9]{36,}')),
@@ -83,12 +83,28 @@ SECRET_PATTERNS = [
 ]
 
 
-def scan_for_secrets(text: str) -> str | None:
-    """Return the label of the first secret pattern found, or None if clean."""
-    for label, pattern in SECRET_PATTERNS:
+def detect_credential_pattern(text: str) -> str | None:
+    """Return the label of the first credential pattern found, or None if clean."""
+    for label, pattern in CREDENTIAL_PATTERNS:
         if pattern.search(text):
             return label
     return None
+
+
+def redact_sensitive(text: str) -> str:
+    """Replace detected credential patterns so they never appear in logs."""
+    if not text:
+        return text
+    redacted = text
+    for _label, pattern in CREDENTIAL_PATTERNS:
+        redacted = pattern.sub("[REDACTED]", redacted)
+    return redacted
+
+
+def safe_log_text(value: object) -> str:
+    """Redact credentials and flatten text for a single diagnostic log line."""
+    return re.sub(r"\s+", " ", redact_sensitive(str(value))).strip()
+
 
 # Summarization prompt for long sections
 SUMMARIZATION_PROMPT = """You are extracting atomic thoughts from an Obsidian note section.
@@ -254,7 +270,7 @@ def chunk_note(note: dict, use_llm: bool, openrouter_key: str,
     for chunk in chunks:
         if word_count(chunk['content']) > LLM_CHUNK_THRESHOLD and use_llm and openrouter_key:
             if verbose:
-                print(f"    LLM chunking section: {chunk['section']} "
+                print(f"    LLM chunking section: {safe_log_text(chunk['section'])} "
                       f"({word_count(chunk['content'])} words)")
             llm_thoughts = llm_distill(title, chunk['content'], openrouter_key)
             for thought in llm_thoughts:
@@ -307,7 +323,7 @@ def llm_distill(title: str, content: str, api_key: str) -> list[str]:
         except (requests.RequestException, json.JSONDecodeError, KeyError) as e:
             if attempt < MAX_RETRIES - 1:
                 wait = RETRY_BACKOFF * (2 ** attempt)
-                print(f"    LLM retry in {wait}s: {e}")
+                print(f"    LLM retry in {wait}s: {safe_log_text(e)}")
                 time.sleep(wait)
             else:
                 print(f"    LLM failed after {MAX_RETRIES} attempts, using raw content")
@@ -354,7 +370,7 @@ def generate_embedding(text: str, api_key: str) -> list[float] | None:
                     print(f"  Embedding failed: rate limit exceeded after {MAX_RETRIES} retries. "
                           f"Try again later or use --limit to reduce batch size.")
                 else:
-                    print(f"  Embedding failed: {e}")
+                    print(f"  Embedding failed: {safe_log_text(e)}")
                 return None
     return None
 
@@ -419,7 +435,7 @@ def insert_thought(content: str, embedding: list[float] | None, metadata: dict,
                 print(f"  Insert failed: Supabase rate limit exceeded after {MAX_RETRIES} retries. "
                       f"Use --limit to reduce batch size.", flush=True)
             else:
-                print(f"  Insert failed: {e}", flush=True)
+                print(f"  Insert failed: {safe_log_text(e)}", flush=True)
             return "failed"
     return "failed"
 
@@ -542,7 +558,7 @@ def main():
                 sys.exit(1)
             resp.raise_for_status()
         except requests.RequestException as e:
-            print(f"Error: could not reach Supabase: {e}", file=sys.stderr)
+            print(f"Error: could not reach Supabase: {safe_log_text(e)}", file=sys.stderr)
             print("  Check SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env", file=sys.stderr)
             sys.exit(1)
 
@@ -599,7 +615,7 @@ def main():
         except Exception as e:
             parse_errors += 1
             if parse_errors <= 5:
-                print(f"  Parse error: {rel_path}: {e}")
+                print(f"  Parse error: {rel_path}: {safe_log_text(e)}")
             continue
 
         # Normalize tags from frontmatter
@@ -720,26 +736,25 @@ def main():
 
     if args.dry_run:
         # Scan for secrets even in dry run so users know before committing
-        dry_secrets = 0
+        flagged_count = 0
         if not args.no_secret_scan:
             for t in all_thoughts:
-                secret_match = scan_for_secrets(t['content'])
-                if secret_match:
-                    dry_secrets += 1
-                    title = t['metadata'].get('title', '?')
-                    section = t['metadata'].get('section', '')
-                    location = f"{title} > {section}" if section else title
-                    print(f"  SECRET DETECTED: {location} — {secret_match}")
+                pattern_label = detect_credential_pattern(t['content'])
+                if pattern_label:
+                    flagged_count += 1
+                    note_path = t.get('note_path', '?')
+                    print(f"  SKIPPED (credential pattern): {note_path} — {pattern_label}")
 
         print()
         print("=== DRY RUN COMPLETE ===")
         print(f"Would import {len(all_thoughts)} thoughts from {len(filtered)} notes")
-        if dry_secrets:
-            print(f"Would skip {dry_secrets} thoughts containing potential secrets")
+        if flagged_count:
+            print(f"Would skip {flagged_count} thoughts containing potential credentials")
         if args.verbose:
             print("\nSample thoughts:")
             for t in all_thoughts[:5]:
-                preview = t['content'][:120] + "..." if len(t['content']) > 120 else t['content']
+                preview_src = redact_sensitive(t['content'])
+                preview = preview_src[:120] + "..." if len(preview_src) > 120 else preview_src
                 print(f"  [{t['metadata']['folder']}] {preview}")
         if args.report:
             _write_report(all_thoughts, filtered, vault_root, args, skip_reasons, dry_run=True)
@@ -756,19 +771,17 @@ def main():
     embed_failures = 0
     insert_failures = 0
     consecutive_failures = 0
-    secrets_skipped = 0
+    skipped_credential_thoughts = 0
     successful_paths = {}  # note_path → first insert timestamp
 
     for i, thought in enumerate(all_thoughts):
         # Scan for secrets before embedding or inserting
         if not args.no_secret_scan:
-            secret_match = scan_for_secrets(thought['content'])
-            if secret_match:
-                secrets_skipped += 1
-                title = thought['metadata'].get('title', '?')
-                section = thought['metadata'].get('section', '')
-                location = f"{title} > {section}" if section else title
-                print(f"  SKIPPED (secret detected): {location} — {secret_match}", flush=True)
+            pattern_label = detect_credential_pattern(thought['content'])
+            if pattern_label:
+                skipped_credential_thoughts += 1
+                note_path = thought.get('note_path', '?')
+                print(f"  SKIPPED (credential pattern): {note_path} — {pattern_label}", flush=True)
                 continue
 
         # Generate embedding (skip if --no-embed)
@@ -829,8 +842,8 @@ def main():
     print(f"  Thoughts inserted:  {inserted}")
     if duplicates:
         print(f"  Duplicates skipped: {duplicates}")
-    if secrets_skipped:
-        print(f"  Secrets skipped:    {secrets_skipped}")
+    if skipped_credential_thoughts:
+        print(f"  Credential thoughts skipped: {skipped_credential_thoughts}")
     if embed_failures:
         print(f"  Embed failures:     {embed_failures}")
     if insert_failures:

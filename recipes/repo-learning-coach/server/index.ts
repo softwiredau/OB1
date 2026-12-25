@@ -1,4 +1,5 @@
 import express from 'express'
+import { rateLimit } from 'express-rate-limit'
 import { existsSync } from 'node:fs'
 import { z } from 'zod'
 
@@ -17,6 +18,17 @@ import { DIST_DIR } from './paths.js'
 const app = express()
 const port = Number(process.env.PORT ?? 8787)
 
+// Cap request volume before any route reads files, talks to Supabase, or
+// serves the SPA shell. 300 req/min/IP is enough for normal UI use and
+// still blocks trivial denial-of-service floods.
+const requestLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+})
+
+app.use(requestLimiter)
 app.use(express.json())
 
 app.get('/api/bootstrap', async (_request, response) => {
