@@ -148,7 +148,7 @@ The run state log lives at `./data/wiki-synthesis-state.jsonl`. Re-running the s
 If you run a Next.js-based Open Brain dashboard, copy the files from [`dashboard-snippets/`](./dashboard-snippets/) into your app:
 
 - `components/GenerateAutobiographyButton.tsx` — a Client Component that drives a Server Action.
-- `wiki-safe.ts` — slug allowlisting and HTML stripping helpers used by the wiki pages. Copy this next to the other snippet modules (or adjust the `@/wiki-safe` import).
+- `wiki-safe.ts` — slug allowlisting helpers used by the wiki pages. Copy this next to the other snippet modules (or adjust the `@/wiki-safe` import).
 - `app/wiki/page.tsx` — the `/wiki` index that lists generated articles and exposes a one-click regenerate button.
 - `app/wiki/[slug]/page.tsx` — a `/wiki/<slug>` detail page that renders the selected article as markdown with raw HTML skipped.
 

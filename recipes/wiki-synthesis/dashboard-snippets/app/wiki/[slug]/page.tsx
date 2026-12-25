@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { isSafeWikiSlug, plainTextFromStored } from "@/wiki-safe";
+import { isSafeWikiSlug } from "@/wiki-safe";
 
 export const dynamic = "force-dynamic";
 
@@ -38,18 +38,16 @@ export default async function WikiArticlePage({
           Wiki
         </Link>
         <h1 className="text-2xl font-semibold mt-1">
-          {plainTextFromStored(meta.title ?? slug.replace(/-/g, " "))}
+          {meta.title ?? slug.replace(/-/g, " ")}
         </h1>
         <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-text-muted">
           {meta.type && (
-            <span className="uppercase tracking-wide">
-              {plainTextFromStored(meta.type)}
-            </span>
+            <span className="uppercase tracking-wide">{meta.type}</span>
           )}
           {meta.generated_at && (
             <>
               <span className="text-text-muted/50">/</span>
-              <span>generated {plainTextFromStored(meta.generated_at).slice(0, 10)}</span>
+              <span>generated {meta.generated_at.slice(0, 10)}</span>
             </>
           )}
           {meta.source_count && (

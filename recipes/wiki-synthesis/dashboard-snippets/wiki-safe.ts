@@ -19,8 +19,3 @@ export function wikiArticleHref(slug: string): string | null {
   // encodeURIComponent is a recognized XSS sanitizer for URL contexts.
   return `/wiki/${encodeURIComponent(slug)}`;
 }
-
-/** Strip HTML tags from stored titles/excerpts before rendering as text. */
-export function plainTextFromStored(value: string): string {
-  return value.replace(/<[^>]*>/g, "").replace(/[<>]/g, "");
-}

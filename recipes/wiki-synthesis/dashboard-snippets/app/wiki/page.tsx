@@ -7,11 +7,7 @@ import {
   GenerateAutobiographyButton,
   type GenerateAutobiographyActionState,
 } from "@/components/GenerateAutobiographyButton";
-import {
-  isSafeWikiSlug,
-  plainTextFromStored,
-  wikiArticleHref,
-} from "@/wiki-safe";
+import { isSafeWikiSlug, wikiArticleHref } from "@/wiki-safe";
 
 export const dynamic = "force-dynamic";
 
@@ -83,14 +79,12 @@ function parseArticle(filePath: string, filename: string): WikiArticleMeta {
 
   return {
     slug,
-    title: plainTextFromStored(meta.title ?? slug.replace(/-/g, " ")),
-    type: meta.type ? plainTextFromStored(meta.type) : undefined,
-    generated_at: meta.generated_at
-      ? plainTextFromStored(meta.generated_at)
-      : undefined,
+    title: meta.title ?? slug.replace(/-/g, " "),
+    type: meta.type,
+    generated_at: meta.generated_at,
     source_count: meta.source_count ? Number(meta.source_count) : undefined,
     size_bytes,
-    excerpt: plainTextFromStored(firstPara),
+    excerpt: firstPara,
   };
 }
 
