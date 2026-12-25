@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, AuthError } from "@/lib/auth";
+import { ApiUrlError, buildApiUrl, encodePositiveIntId } from "@/lib/api-url";
 
 export async function POST(
   request: NextRequest,
@@ -15,10 +16,10 @@ export async function POST(
   }
 
   const { id } = await params;
-  const API_URL = process.env.NEXT_PUBLIC_API_URL!;
 
   try {
-    const res = await fetch(`${API_URL}/ingestion-jobs/${id}/execute`, {
+    const jobId = encodePositiveIntId(id, "job id");
+    const res = await fetch(buildApiUrl(`/ingestion-jobs/${jobId}/execute`), {
       method: "POST",
       headers: { "x-brain-key": apiKey, "Content-Type": "application/json" },
     });
@@ -26,6 +27,9 @@ export async function POST(
     if (!res.ok) return NextResponse.json(data, { status: res.status });
     return NextResponse.json(data);
   } catch (err) {
+    if (err instanceof ApiUrlError) {
+      return NextResponse.json({ error: err.message }, { status: 400 });
+    }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed" },
       { status: 500 }
