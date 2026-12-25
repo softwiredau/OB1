@@ -259,3 +259,6 @@ Solution: Confirm your OB1 project includes the usual `upsert_thought` flow from
 
 **Issue: Re-syncing creates duplicate lessons**  
 Solution: Keep lesson `slug` values stable. The importer uses slugs as the durable source-of-truth key for content updates.
+
+**Issue: API requests start returning HTTP 429**  
+Solution: The local server rate-limits each client IP to 300 requests per minute, including the production SPA fallback. Wait for the window to reset, then retry. This protects file, database, and static-file routes from request floods.

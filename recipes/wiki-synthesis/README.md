@@ -148,8 +148,9 @@ The run state log lives at `./data/wiki-synthesis-state.jsonl`. Re-running the s
 If you run a Next.js-based Open Brain dashboard, copy the files from [`dashboard-snippets/`](./dashboard-snippets/) into your app:
 
 - `components/GenerateAutobiographyButton.tsx` — a Client Component that drives a Server Action.
+- `wiki-safe.ts` — slug allowlisting and HTML stripping helpers used by the wiki pages. Copy this next to the other snippet modules (or adjust the `@/wiki-safe` import).
 - `app/wiki/page.tsx` — the `/wiki` index that lists generated articles and exposes a one-click regenerate button.
-- `app/wiki/[slug]/page.tsx` — a `/wiki/<slug>` detail page that renders the selected article.
+- `app/wiki/[slug]/page.tsx` — a `/wiki/<slug>` detail page that renders the selected article as markdown with raw HTML skipped.
 
 The snippets assume a Tailwind setup with theme tokens like `bg-bg-surface`, `text-text-primary`, `border-violet/40`. Swap these for whatever your dashboard theme uses. You must also add your own authentication guard before surfacing personal content — the snippets ship with `// e.g. await requireSessionOrRedirect();` placeholders.
 

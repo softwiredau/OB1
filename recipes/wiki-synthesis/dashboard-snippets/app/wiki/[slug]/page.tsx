@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { isSafeWikiSlug, plainTextFromStored } from "@/wiki-safe";
 
 export const dynamic = "force-dynamic";
 
@@ -22,7 +23,7 @@ export default async function WikiArticlePage({
   // Add your dashboard's auth guard here.
   // e.g. await requireSessionOrRedirect();
   const { slug } = await params;
-  if (!/^[a-zA-Z0-9_-]+$/.test(slug)) notFound();
+  if (!isSafeWikiSlug(slug)) notFound();
 
   const filePath = join(process.cwd(), "public", "data", "wiki", `${slug}.md`);
   if (!existsSync(filePath)) notFound();
@@ -37,16 +38,18 @@ export default async function WikiArticlePage({
           Wiki
         </Link>
         <h1 className="text-2xl font-semibold mt-1">
-          {meta.title ?? slug.replace(/-/g, " ")}
+          {plainTextFromStored(meta.title ?? slug.replace(/-/g, " "))}
         </h1>
         <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-text-muted">
           {meta.type && (
-            <span className="uppercase tracking-wide">{meta.type}</span>
+            <span className="uppercase tracking-wide">
+              {plainTextFromStored(meta.type)}
+            </span>
           )}
           {meta.generated_at && (
             <>
               <span className="text-text-muted/50">/</span>
-              <span>generated {meta.generated_at.slice(0, 10)}</span>
+              <span>generated {plainTextFromStored(meta.generated_at).slice(0, 10)}</span>
             </>
           )}
           {meta.source_count && (
@@ -65,7 +68,9 @@ export default async function WikiArticlePage({
       </div>
 
       <div className="prose prose-invert prose-sm max-w-none prose-headings:text-text-primary prose-p:text-text-secondary prose-p:leading-relaxed prose-a:text-violet prose-strong:text-text-primary prose-blockquote:border-violet/40 prose-blockquote:text-text-secondary">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{body}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
+          {body}
+        </ReactMarkdown>
       </div>
     </article>
   );
