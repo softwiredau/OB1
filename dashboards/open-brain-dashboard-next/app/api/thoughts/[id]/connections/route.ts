@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, AuthError } from "@/lib/auth";
-import { ApiUrlError, buildApiUrl, parsePositiveIntId } from "@/lib/api-url";
+import { ApiUrlError, buildApiUrl, encodePositiveIntId } from "@/lib/api-url";
 
 export async function GET(
   request: NextRequest,
@@ -20,7 +20,7 @@ export async function GET(
     request.nextUrl.searchParams.get("exclude_restricted") !== "false";
 
   try {
-    const thoughtId = parsePositiveIntId(id, "thought id");
+    const thoughtId = encodePositiveIntId(id, "thought id");
     const url = buildApiUrl(
       `/thought/${thoughtId}/connections?exclude_restricted=${excludeRestricted}&limit=20`
     );

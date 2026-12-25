@@ -6,7 +6,7 @@ import type {
   Reflection,
   IngestionJob,
 } from "./types";
-import { buildApiUrl, parsePositiveIntId } from "./api-url";
+import { buildApiUrl, encodePositiveIntId } from "./api-url";
 
 export class ApiError extends Error {
   constructor(message: string, public status: number) {
@@ -75,7 +75,7 @@ export async function fetchThought(
   id: number,
   excludeRestricted: boolean = true
 ): Promise<Thought> {
-  const thoughtId = parsePositiveIntId(id, "thought id");
+  const thoughtId = encodePositiveIntId(id, "thought id");
   const qs = excludeRestricted ? "" : "?exclude_restricted=false";
   return apiFetch<Thought>(apiKey, `/thought/${thoughtId}${qs}`);
 }
@@ -85,7 +85,7 @@ export async function updateThought(
   id: number,
   data: { content?: string; type?: string; importance?: number; status?: string | null }
 ): Promise<{ id: number; action: string; message: string }> {
-  const thoughtId = parsePositiveIntId(id, "thought id");
+  const thoughtId = encodePositiveIntId(id, "thought id");
   return apiFetch<{ id: number; action: string; message: string }>(
     apiKey,
     `/thought/${thoughtId}`,
@@ -139,7 +139,7 @@ export async function deleteThought(
   apiKey: string,
   id: number
 ): Promise<void> {
-  const thoughtId = parsePositiveIntId(id, "thought id");
+  const thoughtId = encodePositiveIntId(id, "thought id");
   const url = buildApiUrl(`/thought/${thoughtId}`);
   const res = await fetch(url, {
     method: "DELETE",
@@ -210,7 +210,7 @@ export async function fetchReflections(
   apiKey: string,
   thoughtId: number
 ): Promise<Reflection[]> {
-  const id = parsePositiveIntId(thoughtId, "thought id");
+  const id = encodePositiveIntId(thoughtId, "thought id");
   const data = await apiFetch<{ reflections: Reflection[] }>(
     apiKey,
     `/thought/${id}/reflection`

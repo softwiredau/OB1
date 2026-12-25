@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, AuthError } from "@/lib/auth";
-import { ApiUrlError, buildApiUrl, parsePositiveIntId } from "@/lib/api-url";
+import { ApiUrlError, buildApiUrl, encodePositiveIntId } from "@/lib/api-url";
 
 export async function POST(
   request: NextRequest,
@@ -19,7 +19,7 @@ export async function POST(
   const body = await request.json();
 
   try {
-    const thoughtId = parsePositiveIntId(id, "thought id");
+    const thoughtId = encodePositiveIntId(id, "thought id");
     const res = await fetch(buildApiUrl(`/thought/${thoughtId}/reflection`), {
       method: "POST",
       headers: { "x-brain-key": apiKey, "Content-Type": "application/json" },

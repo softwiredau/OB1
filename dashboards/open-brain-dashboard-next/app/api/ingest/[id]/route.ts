@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, AuthError } from "@/lib/auth";
-import { ApiUrlError, buildApiUrl, parsePositiveIntId } from "@/lib/api-url";
+import { ApiUrlError, buildApiUrl, encodePositiveIntId } from "@/lib/api-url";
 
 export async function GET(
   request: NextRequest,
@@ -18,7 +18,7 @@ export async function GET(
   const { id } = await params;
 
   try {
-    const jobId = parsePositiveIntId(id, "job id");
+    const jobId = encodePositiveIntId(id, "job id");
     const res = await fetch(buildApiUrl(`/ingestion-jobs/${jobId}`), {
       headers: { "x-brain-key": apiKey, "Content-Type": "application/json" },
     });

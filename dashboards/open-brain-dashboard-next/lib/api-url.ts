@@ -67,6 +67,11 @@ export function parsePositiveIntId(value: unknown, label = "id"): number {
   throw new ApiUrlError(`Invalid ${label}`);
 }
 
+/** Encode a validated numeric ID for use in an outbound URL path segment. */
+export function encodePositiveIntId(value: unknown, label = "id"): string {
+  return encodeURIComponent(String(parsePositiveIntId(value, label)));
+}
+
 function assertSafeRelativePath(path: string): void {
   if (typeof path !== "string" || path.length === 0) {
     throw new ApiUrlError("Invalid API path");

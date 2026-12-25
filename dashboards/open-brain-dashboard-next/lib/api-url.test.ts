@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   ApiUrlError,
   buildApiUrl,
+  encodePositiveIntId,
   getAllowedApiBase,
   parsePositiveIntId,
 } from "./api-url.ts";
@@ -32,6 +33,18 @@ describe("parsePositiveIntId", () => {
     ]) {
       assert.throws(() => parsePositiveIntId(value), ApiUrlError);
     }
+  });
+});
+
+describe("encodePositiveIntId", () => {
+  it("returns a URI-encoded decimal ID", () => {
+    assert.equal(encodePositiveIntId(42), "42");
+    assert.equal(encodePositiveIntId("7"), "7");
+  });
+
+  it("rejects values that could alter the request URL", () => {
+    assert.throws(() => encodePositiveIntId("1/../../"), ApiUrlError);
+    assert.throws(() => encodePositiveIntId("https://evil.example"), ApiUrlError);
   });
 });
 
